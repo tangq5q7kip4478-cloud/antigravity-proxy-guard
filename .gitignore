@@ -1,0 +1,19 @@
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# logs produced at runtime
+proxylog.txt
+*.log
+
+# editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# PowerShell
+*.bak
+*.bak-*
