@@ -42,7 +42,7 @@ Antigravity 是 Electron 壳 + Go 语言服务器（`resources\bin\language_serv
 ## 快速开始
 
 ```powershell
-git clone https://github.com/<you>/antigravity-proxy-guard.git
+git clone https://github.com/tangq5q7kip4478-cloud/antigravity-proxy-guard.git
 cd antigravity-proxy-guard
 
 # 基础安装：复制到 %LOCALAPPDATA%\ProxyGate + 建「Antigravity (Proxy)」快捷方式
