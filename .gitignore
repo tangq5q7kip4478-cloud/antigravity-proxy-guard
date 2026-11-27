@@ -17,3 +17,7 @@ proxylog.txt
 # PowerShell
 *.bak
 *.bak-*
+# 启动器运行时产物
+aumid-log.txt
+check-last.txt
+antigravity-proxy.ini

@@ -72,18 +72,47 @@ powershell -ExecutionPolicy Bypass -File src\Firewall.ps1 -Revert
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 弹窗「Nothing is listening」 | FlClash 没运行 / 端口不是 7890 | 打开 FlClash，或改 `-ProxyPort` |
-| 弹窗「HTTP through it failed」 | 节点挂了 / 订阅过期 / 选了 DIRECT | 在 FlClash 里换节点 |
-| 弹窗「exit IP equals direct」 | 规则把目标走了直连 | 检查 FlClash 规则与「系统代理」开关 |
-| 能启动但模型列表空 | 环境变量没生效（被别的启动器覆盖） | 必须从 ProxyGate 快捷方式启动 |
-| 弹窗「Traffic bypassing the proxy detected」 | 有进程无视代理直连 | 开 `-EnableFirewall`，或看 `%LOCALAPPDATA%\ProxyGate\proxylog.txt` 里的目标地址 |
+| 弹窗「端口 7890 上没有程序在监听」 | FlClash 没运行 / 端口不是 7890 | 打开 FlClash，或改 ini 里的 `port=` |
+| 弹窗「经它发 HTTP 请求失败」 | 节点挂了 / 订阅过期 / 选了 DIRECT | 在 FlClash 里换节点 |
+| 弹窗「代理出口 IP 与直连出口 IP 相同」 | 规则把目标走了直连 | 检查 FlClash 规则与「系统代理」开关；TUN 模式请确认 `allowtun=1` |
+| 能启动但模型列表空 | 环境变量没生效（被别的启动器覆盖） | 必须从「Antigravity (Proxy)」启动 |
+| 弹窗「检测到绕过代理的直连」 | 有进程无视代理直连 | 开 `-EnableFirewall`，或看 `%LOCALAPPDATA%\ProxyGate\proxylog.txt` 里的目标地址 |
 | 双击快捷方式闪一下没了 | 被策略阻止执行 | 用 `powershell -ExecutionPolicy Bypass -File ...` 手动跑，看报错 |
+| 任务栏出现两个图标 | 固定项是在安装前固定的 | 取消固定，再用新的「Antigravity (Proxy)」重新固定 |
 
 日志：`%LOCALAPPDATA%\ProxyGate\proxylog.txt`，每行形如
 
 ```
-2026-11-26 17:26:41  [antigravity] PASS  proxy-ok  exit=163.128.99.190  direct=182.150.122.66
-2026-11-26 17:26:43  [antigravity] LAUNCH pid=12345 exe=C:\...\Antigravity.exe
-2026-11-26 17:27:03  [antigravity] VERIFY ok  connections-to-proxy=20
-2026-11-26 17:27:03  [antigravity] VERIFY ok  no direct connection
+2026-11-27 19:04:07  [antigravity] PASS  proxy-ok  exit=163.128.99.190  direct=117.175.246.221  mode=http
+2026-11-27 19:04:08  [antigravity] LAUNCH pid=12345 exe=C:\...\Antigravity.exe
+2026-11-27 19:04:14  [antigravity] VERIFY ok  connections-to-proxy=13
+2026-11-27 19:04:15  [antigravity] VERIFY ok  no direct connection
 ```
+
+启动器自己的日志在旁边：`%LOCALAPPDATA%\ProxyGate\aumid-log.txt`。
+
+## 6. 原生启动器与任务栏身份
+
+v1.0 用 `powershell.exe` 当快捷方式目标，问题是双击闪黑框、任务栏两个图标。v1.1 换成 `launcher\Program.cs` 编译出的 WinExe 启动器：
+
+1. 读同目录的 `antigravity-proxy.ini`（没有就用默认值）；
+2. 以隐藏窗口调用 `ProxyGate.ps1`（参数 `-App antigravity -ProxyPort <port> [-AllowTun] -ExePath <exe>`）；
+3. 闸门通过后 Antigravity 才会出现窗口，启动器在 120 秒内每秒扫一次新窗口，把它的 `PKEY_AppUserModel_ID`（`{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}`, pid 5）设成**启动器自己的 exe 全路径**；
+4. 读到同样的值（`readback=`）才算成功，绑上后 20 秒没新窗口就退出；
+5. 独立看门狗线程 125 秒兜底 `Environment.Exit(0)`，保证绝不常驻。
+
+为什么是「启动器自己的路径」：Windows 给未打包应用的固定项身份就是**快捷方式目标 exe 的完整路径**。窗口带同一个字符串，任务栏就把固定项与运行窗口合并成一个按钮。某些实现用 UI Automation 去任务栏按钮里反查这个字符串，任务栏自动隐藏时 UIA 调用会阻塞，启动器因此退不出去——本实现不需要那一步。
+
+副作用：如果 Antigravity 自己被别的入口拉起来（不在启动器下），窗口的 AUMID 就不同，任务栏仍会显示两个图标。这正是我们想暴露的——说明它是绕过闸门启动的。
+
+## 7. TUN 模式
+
+TUN 模式下所有流量（含「直连」）都被虚拟网卡接管，`直连 IP` 与 `代理出口 IP` 相等是**正常现象**，此时 v1.0 的比较逻辑会误判为「没走代理」。v1.1 加 `-AllowTun`：
+
+- 相等时先找 TUN 网卡：`Get-NetAdapter` 里 `Status=Up` 且 `InterfaceDescription` 匹配 `Tunnel|TAP|WinTun|WireGuard|Meta|Mihomo|Clash|sing-box|singbox|utun`；
+- 再查默认路由是否在该网卡上（`Get-NetRoute -DestinationPrefix 0.0.0.0/0`）；
+- 两者都满足才放行，日志写 `PASS tun-mode exit=... adapter=...`；
+- 启动后的复核改成「进程树里有任何非回环出站连接即通过」（不再要求连到代理端口）；
+- 泄漏检测逐条 `Find-NetRoute -RemoteIPAddress` 查出口网卡，只有走**别的网卡**的才算泄漏。
+
+没开 TUN 却传了 `-AllowTun` 也不会放松标准：IP 相等时会因为「找不到 TUN 网卡」或「默认路由不在它上面」而拒绝启动。

@@ -1,17 +1,18 @@
 ﻿#requires -Version 5.1
 <#
-  install.ps1 - install ProxyGate for Antigravity.
+  install.ps1 - 安装 ProxyGate（Antigravity 代理闸门）。
 
-  What it does:
-    * copies the launcher to %LOCALAPPDATA%\ProxyGate
-    * finds Antigravity.exe
-    * creates "Antigravity (Proxy)" shortcuts on the Desktop / Start Menu
-    * optionally adds the outbound firewall backstop (asks for UAC)
+  做四件事：
+    * 把闸门、防火墙脚本、原生启动器复制到 %LOCALAPPDATA%\ProxyGate
+    * 找到 Antigravity.exe，生成 antigravity-proxy.ini
+    * 在桌面 / 开始菜单创建 “Antigravity (Proxy)” 快捷方式（指向原生启动器，
+      不会闪黑框；固定到任务栏后与运行窗口合并成一个图标）
+    * 可选：加出站防火墙兜底（会弹 UAC）
 
-  Usage:
+  用法：
     powershell -ExecutionPolicy Bypass -File install.ps1 [-ProxyPort 7890] [-EnableFirewall] [-ReplaceExisting]
 
-  Nothing is installed system-wide; uninstall.ps1 removes everything again.
+  全部装到用户目录，不写系统目录；uninstall.ps1 可完整还原。
 #>
 [CmdletBinding()]
 param(
@@ -19,16 +20,23 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'ProxyGate'),
     [string]$ExePath = '',
     [switch]$EnableFirewall,
-    # Rename an existing "Antigravity.lnk" (Desktop + Start Menu) to *.lnk.bak-proxygate
-    # and point the original shortcut at ProxyGate, so every launch goes through it.
+    # 把已有的 Antigravity.lnk（桌面 / 开始菜单 / 任务栏固定项）备份成 *.lnk.bak-proxygate，
+    # 并改成走 ProxyGate，这样任何入口启动都不会漏。
     [switch]$ReplaceExisting,
     [switch]$NoDesktopShortcut,
-    [switch]$NoStartMenuShortcut
+    [switch]$NoStartMenuShortcut,
+    # 不用原生启动器，快捷方式退回 powershell.exe（会闪黑框，但不需要编译）
+    [switch]$NoLauncher,
+    # TUN 模式下“直连”也被隧道接管，出口 IP 相同属正常；默认允许。
+    [bool]$AllowTun = $true
 )
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PS   = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$lnkName = 'Antigravity (Proxy).lnk'
+$desktop   = [Environment]::GetFolderPath('Desktop')
+$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 
 function Find-Antigravity {
     $cands = @(
@@ -52,82 +60,168 @@ function Find-Antigravity {
     return ''
 }
 
-function New-Shortcut([string]$path, [string]$target, [string]$arguments, [string]$icon, [string]$desc) {
+function New-Shortcut([string]$path, [string]$target, [string]$arguments, [string]$workDir, [string]$icon, [string]$desc) {
     $ws = New-Object -ComObject WScript.Shell
     $lnk = $ws.CreateShortcut($path)
     $lnk.TargetPath       = $target
     $lnk.Arguments        = $arguments
-    $lnk.WorkingDirectory = Split-Path -Parent $target
+    $lnk.WorkingDirectory = $workDir
     if ($icon -and (Test-Path $icon)) { $lnk.IconLocation = "$icon,0" }
     $lnk.Description      = $desc
     $lnk.Save()
 }
 
-# ---- 1. files ----------------------------------------------------------
+Write-Host '== ProxyGate 安装 ==' -ForegroundColor Cyan
+
+# ---- 1. 文件 -----------------------------------------------------------
 if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }
 foreach ($f in @('ProxyGate.ps1', 'Firewall.ps1')) {
     $src = Join-Path $here ('src\' + $f)
-    if (-not (Test-Path $src)) { throw "Missing $src - run install.ps1 from the repository root." }
+    if (-not (Test-Path $src)) { throw "缺少 $src —— 请在仓库根目录运行 install.ps1。" }
     Copy-Item $src (Join-Path $InstallDir $f) -Force
 }
-Write-Host ("Installed to : {0}" -f $InstallDir)
+$gate = Join-Path $InstallDir 'ProxyGate.ps1'
 
-# ---- 2. locate Antigravity --------------------------------------------
+# 原生启动器（可选：没有就从源码现编，编不了就退回 powershell 快捷方式）
+$launcher = Join-Path $InstallDir 'Antigravity Proxy.exe'
+$icoDst   = Join-Path $InstallDir 'antigravity.ico'
+$launcherSrc = Join-Path $here 'launcher\dist\Antigravity Proxy.exe'
+$icoSrc      = Join-Path $here 'launcher\dist\antigravity.ico'
+if (-not (Test-Path $launcherSrc)) {
+    $builder = Join-Path $here 'launcher\build.ps1'
+    if (Test-Path $builder) {
+        Write-Host '正在编译原生启动器……'
+        try { & $PS -NoProfile -ExecutionPolicy Bypass -File $builder | Out-Host } catch { Write-Warning "编译失败：$($_.Exception.Message)" }
+    }
+}
+if (Test-Path $launcherSrc) {
+    Copy-Item $launcherSrc $launcher -Force
+    if (Test-Path $icoSrc) { Copy-Item $icoSrc $icoDst -Force }
+} else {
+    Write-Warning '没有原生启动器，快捷方式将退回 powershell.exe（启动时会闪一下黑框）。'
+}
+Write-Host ("安装目录 : {0}" -f $InstallDir)
+
+# ---- 2. 定位 Antigravity ----------------------------------------------
 $exe = $ExePath
 if (-not $exe) { $exe = Find-Antigravity }
 if (-not $exe -or -not (Test-Path $exe)) {
-    throw 'Could not find Antigravity.exe. Install Antigravity first, or pass -ExePath "C:\path\to\Antigravity.exe".'
+    throw '找不到 Antigravity.exe。请先安装 Antigravity，或用 -ExePath "C:\路径\Antigravity.exe" 指定。'
 }
-Write-Host ("Antigravity  : {0}" -f $exe)
+Write-Host ("Antigravity : {0}" -f $exe)
 
-# ---- 3. shortcuts ------------------------------------------------------
-$gate     = Join-Path $InstallDir 'ProxyGate.ps1'
-$gateArgs = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -App antigravity -ProxyPort {1} -ExePath "{2}"' -f $gate, $ProxyPort, $exe
-$lnkName  = 'Antigravity (Proxy).lnk'
+# ---- 3. 写启动器配置 ---------------------------------------------------
+$ini = Join-Path $InstallDir 'antigravity-proxy.ini'
+$iniBody = @(
+    '; ProxyGate 启动器配置'
+    '; gate     = 闸门脚本（一般不用改）'
+    '; app      = 预设名（antigravity）'
+    '; port     = 本地混合代理端口'
+    '; exe      = 要启动的 Antigravity.exe'
+    '; extra    = 额外传给 Antigravity 的参数'
+    '; aumid    = auto 表示用启动器自身路径做任务栏身份'
+    '; allowtun = 1 表示允许 TUN 模式（出口 IP 与直连相同）'
+    ("gate={0}" -f $gate)
+    'app=antigravity'
+    ("port={0}" -f $ProxyPort)
+    ("exe={0}" -f $exe)
+    'extra='
+    'aumid=auto'
+    ('allowtun=' + $(if ($AllowTun) { '1' } else { '0' }))
+) -join "`r`n"
+[IO.File]::WriteAllText($ini, $iniBody + "`r`n", (New-Object System.Text.UTF8Encoding($true)))
+Write-Host ("配置文件 : {0}" -f $ini)
 
-$desktop = [Environment]::GetFolderPath('Desktop')
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+# ---- 4. 快捷方式 -------------------------------------------------------
+$useLauncher = (-not $NoLauncher) -and (Test-Path $launcher)
+if ($useLauncher) {
+    $target = $launcher
+    $lnkArgs = ''
+    $work   = $InstallDir
+    $icon   = if (Test-Path $icoDst) { $icoDst } else { $launcher }
+} else {
+    $target = $PS
+    $lnkArgs = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -App antigravity -ProxyPort {1} -ExePath "{2}"' -f $gate, $ProxyPort, $exe
+    $work   = $InstallDir
+    $icon   = $exe
+}
+$desc = '通过本地代理启动 Antigravity；代理不可用时拒绝启动'
 
 if (-not $NoDesktopShortcut) {
-    New-Shortcut (Join-Path $desktop $lnkName) $PS $gateArgs $exe 'Launch Antigravity through the local proxy (refuses to start without it)'
-    Write-Host ("Shortcut     : {0}" -f (Join-Path $desktop $lnkName))
+    $p = Join-Path $desktop $lnkName
+    New-Shortcut $p $target $lnkArgs $work $icon $desc
+    Write-Host ("桌面快捷方式 : {0}" -f $p)
 }
 if (-not $NoStartMenuShortcut) {
-    New-Shortcut (Join-Path $startMenu $lnkName) $PS $gateArgs $exe 'Launch Antigravity through the local proxy (refuses to start without it)'
-    Write-Host ("Shortcut     : {0}" -f (Join-Path $startMenu $lnkName))
+    $p = Join-Path $startMenu $lnkName
+    New-Shortcut $p $target $lnkArgs $work $icon $desc
+    Write-Host ("开始菜单     : {0}" -f $p)
 }
 
-# ---- 4. optionally take over the original shortcuts --------------------
+# ---- 5. 接管已有入口 ---------------------------------------------------
 if ($ReplaceExisting) {
     $wsObj = New-Object -ComObject WScript.Shell
-    foreach ($dir in @($desktop, $startMenu, (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'))) {
+    $dirs = @($desktop, $startMenu, (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'))
+    foreach ($dir in $dirs) {
         $orig = Join-Path $dir 'Antigravity.lnk'
         if (-not (Test-Path $orig)) { continue }
 
-        $curArgs = ''
-        try { $curArgs = $wsObj.CreateShortcut($orig).Arguments } catch { }
-        if ($curArgs -and $curArgs.ToLower().Contains($InstallDir.ToLower())) {
-            Write-Host ("Already gated: {0}" -f $orig)
+        $curTarget = ''; $curArgs = ''
+        try { $curTarget = $wsObj.CreateShortcut($orig).TargetPath; $curArgs = $wsObj.CreateShortcut($orig).Arguments } catch { }
+        $isOurs = ($curArgs -and $curArgs.ToLower().Contains($InstallDir.ToLower())) -or
+                  ($curTarget -and $curTarget.ToLower().StartsWith($InstallDir.ToLower()))
+        if ($isOurs) {
+            Write-Host ("已是闸门版，跳过 : {0}" -f $orig)
             continue
         }
 
         $bak = $orig + '.bak-proxygate'
         if (-not (Test-Path $bak)) { Copy-Item $orig $bak -Force }
-        New-Shortcut $orig $PS $gateArgs $exe 'Antigravity (via ProxyGate)'
-        Write-Host ("Replaced     : {0}  (backup: {1})" -f $orig, $bak)
+        New-Shortcut $orig $target $lnkArgs $work $icon 'Antigravity（经 ProxyGate）'
+        Write-Host ("已接管     : {0}  (备份: {1})" -f $orig, $bak)
     }
-    Write-Host 'Note: taskbar pins captured before this change may still point at the exe; unpin and re-pin them once.'
+    Write-Host '提示：如果任务栏固定项是本次之前固定的，取消固定后重新固定一次即可。'
 }
 
-# ---- 5. optional firewall backstop ------------------------------------
+# ---- 6. 可选：防火墙兜底 ----------------------------------------------
 if ($EnableFirewall) {
-    Write-Host 'Adding firewall rules (UAC prompt follows)...'
+    Write-Host '正在添加防火墙规则（会弹 UAC）……'
     & $PS -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir 'Firewall.ps1') -AppPath $exe
 } else {
-    Write-Host 'Firewall backstop not enabled (re-run with -EnableFirewall, or run Firewall.ps1 later).'
+    Write-Host '未启用防火墙兜底（可加 -EnableFirewall 重跑，或以后单独运行 Firewall.ps1）。'
+}
+
+# ---- 7. 自检 -----------------------------------------------------------
+if ($useLauncher) {
+    Write-Host ''
+    Write-Host '正在自检……'
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName  = $launcher
+        $psi.Arguments = '--check'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError  = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $done = $proc.WaitForExit(60000)
+        if ($done) {
+            $null = $proc.StandardOutput.ReadToEnd()
+            $out = Join-Path $InstallDir 'check-last.txt'
+            if (Test-Path $out) {
+                Get-Content $out -Encoding UTF8 | Where-Object { $_ -match '^PASS|^exit=' } | ForEach-Object { Write-Host ("  " + $_) }
+            }
+            Write-Host ("  退出码 = {0}" -f $proc.ExitCode)
+        } else {
+            $proc.Kill()
+            Write-Host '  超时（FlClash 没开？）'
+        }
+    } catch {
+        Write-Warning ("自检没跑起来：{0}" -f $_.Exception.Message)
+    }
 }
 
 Write-Host ''
-Write-Host 'Done. Use the "Antigravity (Proxy)" shortcut from now on.'
-Write-Host 'Self-test any time:  powershell -ExecutionPolicy Bypass -File "' -NoNewline
-Write-Host ($gate + '" -CheckOnly')
+Write-Host '完成。以后请用 “Antigravity (Proxy)” 快捷方式启动。' -ForegroundColor Green
+Write-Host '随时自检： & "' -NoNewline
+Write-Host ('{0}" --check' -f $launcher)
